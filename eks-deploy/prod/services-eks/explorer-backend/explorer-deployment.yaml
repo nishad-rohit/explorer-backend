@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: explorer-backend
+  namespace: prod
+  labels:
+    app: explorer-backend
+spec:
+  revisionHistoryLimit: 5
+  replicas: 1
+  selector:
+    matchLabels:
+      app: explorer-backend
+  template:
+    metadata:
+      labels:
+        app: explorer-backend
+      annotations:
+        force-reload: "0"
+    spec:
+      initContainers:
+        - name: init-logs
+          image: busybox
+          command: ["sh", "-c", "mkdir -p /var/log/explorer-backend && chown -R 1001:1001 /var/log/explorer-backend"]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+          volumeMounts:
+            - name: explorer-backend-logs
+              mountPath: /var/log/explorer-backend
+      containers:
+        - name: explorer-backend
+          image: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/<ECR_REPOSITORY>:explorer-backend-latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3333
+              name: http-3333
+          envFrom:
+            - secretRef:
+                name: explorer-backend-secrets
+          env:
+            - name: LOG_PATH
+              value: /var/log/explorer-backend
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            runAsNonRoot: true
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: explorer-backend-logs
+              mountPath: /var/log/explorer-backend
+          command: ["/bin/sh", "-c"]
+          args: 
+            - |
+              mkdir -p /var/log/explorer-backend && \
+              exec /app/explorer_app 2>&1 | tee -a /var/log/explorer-backend/explorer-backend.log
+
+        - name: logrotate
+          image: alpine:3.19
+          command: ["/bin/sh", "-c"]
+          args:
+            - "apk add --no-cache logrotate && while true; do logrotate /etc/logrotate.d/logrotate.conf; sleep 86400; done"
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: 50m
+              memory: 128Mi
+          volumeMounts:
+            - name: explorer-backend-logs
+              mountPath: /var/log/explorer-backend
+            - name: logrotate-config
+              mountPath: /etc/logrotate.d/logrotate.conf
+              subPath: logrotate.conf
+          
+      volumes:
+        - name: explorer-backend-logs
+          persistentVolumeClaim:
+            claimName: explorer-backend-pvc
+        - name: logrotate-config
+          configMap:
+            name: explorer-backend-logrotate

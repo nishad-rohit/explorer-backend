@@ -1,0 +1,127 @@
+name: Explorer Backend CI/CD To EKS Production
+
+on:
+  # push:
+  #   branches:
+  #     - main
+  #   paths:
+  #     - 'eks-deploy/prod/services-eks/explorer-backend/**'
+  workflow_dispatch:
+
+env:
+  IMAGE_BASENAME: explorer-backend
+  LATEST_TAG: explorer-backend-latest
+  ROLLBACK_TAG: explorer-backend-rollback
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+      EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
+      JUMP_USER: ${{ secrets.SSH_JUMP_USER }}
+      JUMP_HOST: ${{ secrets.SSH_JUMP_HOST }}
+      ECR_REPOSITORY: ${{ secrets.ECR_REPOSITORY }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        run: |
+          aws ecr get-login-password --region $AWS_REGION | \
+          docker login --username AWS --password-stdin \
+          ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.$AWS_REGION.amazonaws.com
+
+      - name: Shift latest → rollback
+        run: |
+          set -euo pipefail
+          REPO="${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
+          SRC="${REPO}:${LATEST_TAG}"
+          DST="${REPO}:${ROLLBACK_TAG}"
+          if docker pull "${SRC}"; then
+            docker tag "${SRC}" "${DST}"
+            docker push "${DST}"
+          fi
+
+      - name: Build & push explorer backend image
+        id: build
+        run: |
+          REPO="${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}"
+          IMAGE="${REPO}:${LATEST_TAG}"
+          docker build -t "$IMAGE" -f ./Dockerfile .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> $GITHUB_OUTPUT
+
+      - name: Start SSH agent
+        uses: webfactory/ssh-agent@v0.9.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_JUMP_PRIVATE_KEY }}
+
+      - name: Parse Explorer Backend Secrets (prod)
+        run: |
+          echo '${{ secrets.EKS_PROD_EXPLORER_BACKEND_SECRETS }}' > explorer.json
+          jq -r 'to_entries|map("\(.key)=\(.value)")|.[]' explorer.json > explorer-backend.env
+          shred -u explorer.json
+
+      - name: Copy explorer backend manifests & secrets to Bastion Host
+        run: |
+          ssh -o StrictHostKeyChecking=no $JUMP_USER@$JUMP_HOST 'mkdir -p ~/deploy/explorer/prod/explorer-backend'
+          rsync -avz -e 'ssh -o StrictHostKeyChecking=no' \
+            ./eks-deploy/prod/services-eks/explorer-backend/ \
+            $JUMP_USER@$JUMP_HOST:~/deploy/explorer/prod/explorer-backend
+          scp -o StrictHostKeyChecking=no explorer-backend.env \
+            $JUMP_USER@$JUMP_HOST:~/deploy/explorer/prod/explorer-backend
+
+      - name: Deploy explorer backend to EKS
+        env:
+          LATEST_IMAGE: ${{ steps.build.outputs.IMAGE }}
+        run: |
+          ssh -o StrictHostKeyChecking=no $JUMP_USER@$JUMP_HOST \
+            "AWS_REGION=${AWS_REGION} \
+            AWS_ROLE_ARN=${AWS_ROLE_ARN} \
+            EKS_CLUSTER_NAME=${EKS_CLUSTER_NAME} \
+            LATEST_IMAGE=${LATEST_IMAGE} \
+            bash -s" << 'EOSSH'
+              set -euo pipefail
+              DEPLOY_DIR=~/deploy/explorer/prod/explorer-backend
+              cd $DEPLOY_DIR
+
+              # Update kubeconfig
+              aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER_NAME"
+
+              # Apply secrets from env file
+              kubectl -n prod create secret generic explorer-backend-secrets \
+                --from-env-file=explorer-backend.env \
+                --dry-run=client -o yaml | kubectl apply -f -
+              rm -f explorer-backend.env
+
+              # Apply manifests
+              kubectl apply -f explorer-configmap.yaml
+              kubectl apply -f explorer-deployment.yaml
+              kubectl apply -f explorer-service.yaml
+              kubectl apply -f explorer-hpa.yaml
+
+              # Force new rollout
+              kubectl -n prod patch deployment explorer-backend \
+                -p "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"force-reload\":\"$(date +%s)\"}}}}}"
+
+              # Update deployment image
+              kubectl -n prod set image deployment/explorer-backend \
+                explorer-backend="$LATEST_IMAGE"
+
+              # Wait for rollout
+              kubectl -n prod rollout status deployment/explorer-backend --timeout=3m
+              kubectl -n prod get pods,svc,deploy -l app=explorer-backend -o wide
+          EOSSH

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: explorer-backend-logrotate
+  namespace: prod
+data:
+  logrotate.conf: |
+    /var/log/explorer-backend/*.log {
+        size 100M
+        rotate 7
+        compress
+        missingok
+        notifempty
+        copytruncate
+    }

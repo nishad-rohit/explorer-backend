@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: explorer-backend-dev
+  namespace: dev
+spec:
+  selector:
+    app: explorer-backend-dev
+  ports:
+    - name: http-3333
+      port: 3333
+      targetPort: 3333
+  type: ClusterIP
